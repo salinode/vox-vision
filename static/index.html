@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="static/style.css">
+    <title>Vox Vision</title>
+  </head>
+<body>
+  <h1>Vox Vision</h1>
+  <div id="status" class="status">Status: Waiting for input...</div>
+
+  <h3>Results:</h3>
+  <div class="results-container">
+    <div class="result-card">
+      <h4>Recognized Speech</h4>
+      <div class="recognized-text-block">
+        <p class="recognized-text" id="recognizedText">Say "start recording" to begin</p>
+      </div>
+      
+      <h4>Intent Analysis</h4>
+      <div class="intent-display" id="intent">-</div>
+    </div>
+  
+    <div class="audio-block">
+      <audio id="audioPlayer" controls hidden></audio>
+    </div>
+  </div>
+
+  <h3>Activity Log:</h3>
+  <pre id="debugLog"></pre>
+
+  <script src="https://cdn.socket.io/4.5.1/socket.io.min.js"></script>
+  <script>
+    const API_BASE = window.location.hostname === "localhost" 
+      ? "http://localhost:5000" 
+      : "https://46fdb71163c3.ngrok-free.app";
+    
+    const socket = io(API_BASE);
+
+    let mediaRecorder;
+    let audioChunks = [];
+    let isRecording = false;
+    let isProcessingCommand = false; // Prevent double-triggers
+    let sharedMicStream = null; // Reuse this stream for all recordings
+
+    const statusElement = document.getElementById('status');
+    const debugLog = document.getElementById('debugLog');
+    const audioPlayer = document.getElementById('audioPlayer');
+
+    function updateStatus(message, className = '') {
+      statusElement.textContent = `Status: ${message}`;
+      statusElement.className = `status ${className}`;
+    }
+
+    function logDebug(message) {
+      const timestamp = new Date().toLocaleTimeString();
+      debugLog.innerHTML += `[${timestamp}] ${message}\n`;
+      debugLog.scrollTop = debugLog.scrollHeight;
+    }
+
+    // Single recognition instance for everything
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const recognition = new SpeechRecognition();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.lang = 'en-US';
+
+    recognition.onstart = () => {
+      logDebug("🎤 Voice recognition started");
+    };
+
+    recognition.onend = () => {
+      logDebug("🔄 Recognition ended, restarting...");
+      
+      // Always restart unless we're explicitly stopping
+      if (!recognition.stopped) {
+        setTimeout(() => {
+          try {
+            recognition.start();
+          } catch (e) {
+            logDebug(`⚠️ Restart failed: ${e.message}`);
+          }
+        }, 100);
+      }
+    };
+
+    recognition.onresult = (event) => {
+      let interimTranscript = '';
+      let finalTranscript = '';
+      
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = event.results[i][0].transcript;
+        if (event.results[i].isFinal) {
+          finalTranscript += transcript;
+        } else {
+          interimTranscript += transcript;
+        }
+      }
+
+      if (interimTranscript) {
+        updateStatus(`Heard: ${interimTranscript}`, 'listening');
+      }
+
+      if (finalTranscript) {
+        const cleanTranscript = finalTranscript.toLowerCase().trim();
+        logDebug(`📝 Recognized: "${finalTranscript}"`);
+        
+        // Prevent processing the same command multiple times
+        if (isProcessingCommand) {
+          logDebug("⏳ Already processing a command, ignoring...");
+          return;
+        }
+        
+        // Check for commands - order matters! Check longer phrases first
+        if ((cleanTranscript.includes('stop recording') || 
+             cleanTranscript.includes('stop') ||
+             cleanTranscript.includes('end recording')) && isRecording) {
+          isProcessingCommand = true;
+          logDebug("🛑 'Stop recording' command detected");
+          stopRecording();
+          setTimeout(() => { isProcessingCommand = false; }, 2000);
+        }
+        else if (cleanTranscript.includes('start recording') && !isRecording) {
+          isProcessingCommand = true;
+          logDebug("🎬 'Start recording' command detected");
+          startRecording();
+          setTimeout(() => { isProcessingCommand = false; }, 2000);
+        } 
+        else if (cleanTranscript.includes('reload')) {
+          logDebug("🔄 Reloading page...");
+          window.location.reload();
+        }
+      }
+    };
+
+    recognition.onerror = (event) => {
+      if (event.error === 'no-speech') {
+        // Ignore no-speech errors, they're normal
+        return;
+      }
+      logDebug(`⚠️ Recognition error: ${event.error}`);
+    };
+
+    async function startRecording() {
+      if (isRecording) {
+        logDebug("⚠️ Already recording, ignoring command");
+        return;
+      }
+
+      try {
+        logDebug("🎙️ Starting recording with shared stream...");
+        
+        // Use the shared stream if available, otherwise request it once
+        if (!sharedMicStream) {
+          logDebug("🎤 Requesting microphone permission (one-time)...");
+          sharedMicStream = await navigator.mediaDevices.getUserMedia({ 
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              sampleRate: 44100
+            }
+          });
+          logDebug("✅ Microphone permission granted");
+        }
+
+        mediaRecorder = new MediaRecorder(sharedMicStream, {
+          mimeType: 'audio/webm;codecs=opus'
+        });
+        
+        audioChunks = [];
+
+        mediaRecorder.start(100); // Request data every 100ms
+        
+        mediaRecorder.ondataavailable = (event) => {
+          if (event.data.size > 0) {
+            audioChunks.push(event.data);
+            logDebug(`📦 Audio chunk collected: ${event.data.size} bytes`);
+          }
+        };
+
+        mediaRecorder.onerror = (event) => {
+          logDebug(`❌ MediaRecorder error: ${event.error}`);
+          isRecording = false;
+          updateStatus("Recording error occurred", "error");
+        };
+
+        mediaRecorder.onstop = async () => {
+          logDebug("⏹️ MediaRecorder stopped - processing audio...");
+          logDebug(`📊 Collected ${audioChunks.length} audio chunks`);
+          
+          // DON'T stop the shared stream - we'll reuse it
+          
+          if (audioChunks.length === 0) {
+            logDebug("❌ No audio data captured");
+            updateStatus("No audio captured. Please try again.", "error");
+            return;
+          }
+
+          updateStatus("Processing audio...", "processing");
+          
+          const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+          logDebug(`📊 Audio blob created: ${audioBlob.size} bytes`);
+          
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const base64Audio = reader.result.split(",")[1];
+            
+            if (!base64Audio || base64Audio.length === 0) {
+              logDebug("❌ Base64 conversion failed");
+              updateStatus("Audio processing failed", "error");
+              return;
+            }
+
+            socket.emit("process_audio", { audio_data: base64Audio });
+            logDebug(`⬆️ Sent ${audioBlob.size} bytes to server`);
+          };
+          
+          reader.onerror = (error) => {
+            logDebug(`❌ FileReader error: ${error}`);
+          };
+          
+          reader.readAsDataURL(audioBlob);
+        };
+
+        // Start recording without timeslice - it will only stop when we call stop()
+        // mediaRecorder.start();
+        isRecording = true;
+        updateStatus("🔴 Recording... Say 'stop recording' when done", "recording-glow");
+        logDebug("🎙️ Recording started - listening for 'stop recording'");
+
+      } catch (error) {
+        logDebug(`❌ Recording error: ${error.message}`);
+        updateStatus("Microphone access denied or unavailable", "error");
+        isRecording = false;
+      }
+    }
+
+    function stopRecording() {
+      if (!isRecording) {
+        logDebug("⚠️ Not recording, ignoring stop command");
+        return;
+      }
+
+      logDebug(`📊 MediaRecorder state before stop: ${mediaRecorder?.state}`);
+      
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        mediaRecorder.stop();
+        isRecording = false;
+        updateStatus("Processing audio...", "processing");
+        logDebug("⏹️ Stop command sent to MediaRecorder");
+      } else {
+        logDebug(`⚠️ MediaRecorder already inactive or undefined`);
+        isRecording = false;
+      }
+    }
+
+    socket.on("audio_processed", (data) => {
+      logDebug(`✅ Received processed audio`);
+      document.getElementById("recognizedText").textContent = data.text || "No text recognized";
+      document.getElementById("intent").textContent = data.intent || "Unknown";
+      
+      if (data.intent === "Object Detection") {
+        logDebug("🔍 Object Detection mode activated");
+        document.getElementById("intent").style.backgroundColor = "rgba(0, 206, 201, 0.15)";
+      } else {
+        document.getElementById("intent").style.backgroundColor = "rgba(108, 92, 231, 0.15)";
+      }
+      
+      if (data.audio_url) {
+        playAudio(data.audio_url);
+      }
+
+      updateStatus("Listening for 'start recording'...", "listening");
+    });
+
+    socket.on("text_processed", (data) => {
+      logDebug(`✅ Processed text: ${data.text}`);
+      document.getElementById("recognizedText").textContent = data.text;
+      
+      if (data.audio_url) {
+        playAudio(data.audio_url);
+      }
+
+      updateStatus("Listening for 'start recording'...", "listening");
+
+    });
+
+    socket.on("error", (data) => {
+      logDebug(`❌ Server error: ${data.error}`);
+      updateStatus("Error occurred!", "error");
+    });
+
+    function playAudio(url) {
+      audioPlayer.src = url;
+      audioPlayer.hidden = false;
+      audioPlayer.play().catch(e => {
+        logDebug(`⚠️ Audio playback failed: ${e.message}`);
+      });
+    }
+
+    // Initialize - start recognition once
+    logDebug("🚀 Vox Vision initialized");
+    updateStatus("Initializing...", "listening");
+    recognition.stopped = false;
+    
+    try {
+      recognition.start();
+      updateStatus("Listening for 'start recording'...", "listening");
+    } catch (e) {
+      logDebug(`❌ Failed to start recognition: ${e.message}`);
+      updateStatus("Failed to start. Refresh the page.", "error");
+    }
+  </script>
+</body>
+</html>
